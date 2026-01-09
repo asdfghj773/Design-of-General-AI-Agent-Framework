@@ -1,0 +1,754 @@
+import json
+import uuid
+import logging
+import asyncio
+import inspect
+from abc import ABC, abstractmethod
+from typing import Dict, List, Any, Optional, Callable, Union, Tuple
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+
+# ====================== 基础数据结构 ======================
+
+class AgentStatus(Enum):
+    """Agent状态枚举"""
+    IDLE = "idle"
+    THINKING = "thinking"
+    EXECUTING = "executing"
+    WAITING = "waiting"
+    ERROR = "error"
+    COMPLETED = "completed"
+
+class MessageType(Enum):
+    """消息类型枚举"""
+    USER = "user"
+    AGENT = "agent"
+    SYSTEM = "system"
+    TOOL = "tool"
+
+@dataclass
+class Message:
+    """消息数据结构"""
+    content: str
+    role: MessageType
+    timestamp: datetime = field(default_factory=datetime.now)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+@dataclass
+class Tool:
+    """工具定义"""
+    name: str
+    func: Callable
+    description: str
+    parameters: Dict[str, Any]
+    required_params: List[str] = field(default_factory=list)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为字典格式"""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.parameters,
+            "required_params": self.required_params
+        }
+
+# ====================== 记忆系统 ======================
+
+class MemorySystem(ABC):
+    """记忆系统抽象基类"""
+    
+    @abstractmethod
+    def add(self, message: Message) -> None:
+        """添加消息到记忆"""
+        pass
+    
+    @abstractmethod
+    def get_recent(self, n: int = 10) -> List[Message]:
+        """获取最近n条消息"""
+        pass
+    
+    @abstractmethod
+    def search(self, query: str, limit: int = 5) -> List[Message]:
+        """搜索相关记忆"""
+        pass
+    
+    @abstractmethod
+    def clear(self) -> None:
+        """清空记忆"""
+        pass
+
+class ShortTermMemory(MemorySystem):
+    """短期记忆实现"""
+    
+    def __init__(self, max_size: int = 100):
+        self.messages: List[Message] = []
+        self.max_size = max_size
+    
+    def add(self, message: Message) -> None:
+        self.messages.append(message)
+        # 保持最大大小限制
+        if len(self.messages) > self.max_size:
+            self.messages = self.messages[-self.max_size:]
+    
+    def get_recent(self, n: int = 10) -> List[Message]:
+        return self.messages[-n:] if self.messages else []
+    
+    def search(self, query: str, limit: int = 5) -> List[Message]:
+        # 简单的关键词搜索实现
+        results = []
+        query_lower = query.lower()
+        for msg in reversed(self.messages):
+            if query_lower in msg.content.lower():
+                results.append(msg)
+                if len(results) >= limit:
+                    break
+        return results
+    
+    def clear(self) -> None:
+        self.messages.clear()
+
+class LongTermMemory(MemorySystem):
+    """长期记忆实现（简化版）"""
+    
+    def __init__(self, storage_path: Optional[str] = None):
+        self.memories: List[Dict[str, Any]] = []
+        self.storage_path = storage_path
+    
+    def add(self, message: Message) -> None:
+        memory = {
+            "id": message.id,
+            "content": message.content,
+            "role": message.role.value,
+            "timestamp": message.timestamp.isoformat(),
+            "metadata": message.metadata
+        }
+        self.memories.append(memory)
+    
+    def get_recent(self, n: int = 10) -> List[Message]:
+        recent = self.memories[-n:] if self.memories else []
+        return [
+            Message(
+                content=m["content"],
+                role=MessageType(m["role"]),
+                timestamp=datetime.fromisoformat(m["timestamp"]),
+                metadata=m["metadata"],
+                id=m["id"]
+            ) for m in recent
+        ]
+    
+    def search(self, query: str, limit: int = 5) -> List[Message]:
+        # 简化的搜索实现
+        results = []
+        query_lower = query.lower()
+        for mem in reversed(self.memories):
+            if query_lower in mem["content"].lower():
+                message = Message(
+                    content=mem["content"],
+                    role=MessageType(mem["role"]),
+                    timestamp=datetime.fromisoformat(mem["timestamp"]),
+                    metadata=mem["metadata"],
+                    id=mem["id"]
+                )
+                results.append(message)
+                if len(results) >= limit:
+                    break
+        return results
+    
+    def clear(self) -> None:
+        self.memories.clear()
+
+# ====================== 工具系统 ======================
+
+class ToolRegistry:
+    """工具注册表"""
+    
+    def __init__(self):
+        self.tools: Dict[str, Tool] = {}
+    
+    def register(self, tool: Tool) -> None:
+        """注册工具"""
+        self.tools[tool.name] = tool
+    
+    def register_function(self, func: Callable, name: Optional[str] = None,
+                         description: Optional[str] = None) -> None:
+        """注册函数作为工具"""
+        tool_name = name or func.__name__
+        tool_description = description or func.__doc__ or f"执行 {tool_name} 函数"
+        
+        # 解析参数
+        sig = inspect.signature(func)
+        parameters = {}
+        required_params = []
+        
+        for param_name, param in sig.parameters.items():
+            param_info = {"type": str(param.annotation) if param.annotation != inspect.Parameter.empty else "any"}
+            if param.default != inspect.Parameter.empty:
+                param_info["default"] = param.default
+            else:
+                required_params.append(param_name)
+            parameters[param_name] = param_info
+        
+        tool = Tool(
+            name=tool_name,
+            func=func,
+            description=tool_description,
+            parameters=parameters,
+            required_params=required_params
+        )
+        self.register(tool)
+    
+    def get_tool(self, name: str) -> Optional[Tool]:
+        """获取工具"""
+        return self.tools.get(name)
+    
+    def list_tools(self) -> List[Dict[str, Any]]:
+        """列出所有工具"""
+        return [tool.to_dict() for tool in self.tools.values()]
+    
+    async def execute(self, tool_name: str, **kwargs) -> Any:
+        """执行工具"""
+        tool = self.get_tool(tool_name)
+        if not tool:
+            raise ValueError(f"工具 '{tool_name}' 未找到")
+        
+        # 检查必需参数
+        for param in tool.required_params:
+            if param not in kwargs:
+                raise ValueError(f"缺少必需参数: {param}")
+        
+        # 执行工具
+        if asyncio.iscoroutinefunction(tool.func):
+            return await tool.func(**kwargs)
+        else:
+            return tool.func(**kwargs)
+
+# ====================== 核心Agent类 ======================
+
+class BaseAgent(ABC):
+    """Agent基类"""
+    
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        memory: Optional[MemorySystem] = None,
+        tools: Optional[ToolRegistry] = None,
+        **kwargs
+    ):
+        self.name = name
+        self.description = description
+        self.status = AgentStatus.IDLE
+        self.memory = memory or ShortTermMemory()
+        self.tools = tools or ToolRegistry()
+        self.config = kwargs
+        self.logger = logging.getLogger(f"Agent.{name}")
+        
+        # 注册默认工具
+        self._register_default_tools()
+    
+    def _register_default_tools(self):
+        """注册默认工具"""
+        
+        async def search_memory(query: str) -> str:
+            """搜索记忆"""
+            memories = self.memory.search(query, limit=5)
+            if not memories:
+                return "没有找到相关记忆"
+            results = [f"- {m.content[:100]}..." for m in memories]
+            return f"找到 {len(results)} 条相关记忆:\n" + "\n".join(results)
+        
+        self.tools.register_function(search_memory, name="search_memory")
+    
+    @abstractmethod
+    async def think(self, input_text: str, context: Dict[str, Any] = None) -> Dict[str, Any]:
+        """思考过程 - 子类必须实现"""
+        pass
+    
+    @abstractmethod
+    async def plan(self, goal: str) -> List[Dict[str, Any]]:
+        """制定计划 - 子类必须实现"""
+        pass
+    
+    async def execute_tool(self, tool_name: str, **kwargs) -> Any:
+        """执行工具"""
+        try:
+            self.status = AgentStatus.EXECUTING
+            result = await self.tools.execute(tool_name, **kwargs)
+            self.logger.info(f"执行工具 {tool_name} 成功")
+            return result
+        except Exception as e:
+            self.logger.error(f"执行工具 {tool_name} 失败: {e}")
+            raise
+        finally:
+            self.status = AgentStatus.IDLE
+    
+    def add_memory(self, content: str, role: MessageType, metadata: Dict[str, Any] = None):
+        """添加记忆"""
+        message = Message(
+            content=content,
+            role=role,
+            metadata=metadata or {}
+        )
+        self.memory.add(message)
+    
+    def get_context(self, recent_messages: int = 10) -> List[Message]:
+        """获取上下文"""
+        return self.memory.get_recent(recent_messages)
+    
+    async def process(self, input_text: str, **kwargs) -> str:
+        """处理输入并返回响应"""
+        try:
+            self.status = AgentStatus.THINKING
+            self.add_memory(input_text, MessageType.USER)
+            
+            # 获取上下文
+            context = {
+                "recent_messages": self.get_context(),
+                "agent_name": self.name,
+                **kwargs
+            }
+            
+            # 思考过程
+            thought = await self.think(input_text, context)
+            
+            # 执行动作
+            if thought.get("action") == "use_tool":
+                tool_name = thought.get("tool_name")
+                tool_args = thought.get("tool_args", {})
+                result = await self.execute_tool(tool_name, **tool_args)
+                
+                # 记录工具执行结果
+                self.add_memory(
+                    f"执行工具 {tool_name} 结果: {result}",
+                    MessageType.TOOL,
+                    {"tool_name": tool_name, "result": str(result)}
+                )
+                
+                # 基于工具结果继续思考
+                follow_up = await self.think(
+                    f"工具执行结果: {result}",
+                    {**context, "tool_result": result}
+                )
+                
+                response = follow_up.get("response", f"执行完成。结果: {result}")
+            else:
+                response = thought.get("response", "我没有理解你的请求")
+            
+            # 记录Agent响应
+            self.add_memory(response, MessageType.AGENT)
+            self.status = AgentStatus.COMPLETED
+            
+            return response
+            
+        except Exception as e:
+            self.status = AgentStatus.ERROR
+            self.logger.error(f"处理过程中发生错误: {e}")
+            return f"处理过程中发生错误: {e}"
+    
+    async def run(self, goal: str, max_steps: int = 10) -> Dict[str, Any]:
+        """运行多步任务"""
+        steps = []
+        current_goal = goal
+        
+        for step in range(max_steps):
+            self.logger.info(f"步骤 {step + 1}/{max_steps}: {current_goal}")
+            
+            # 思考如何实现当前目标
+            thought = await self.think(current_goal, {"step": step, "total_steps": max_steps})
+            
+            step_result = {
+                "step": step + 1,
+                "goal": current_goal,
+                "thought": thought,
+                "action": thought.get("action"),
+                "result": None
+            }
+            
+            # 执行动作
+            if thought.get("action") == "use_tool":
+                tool_name = thought.get("tool_name")
+                tool_args = thought.get("tool_args", {})
+                try:
+                    result = await self.execute_tool(tool_name, **tool_args)
+                    step_result["result"] = result
+                    step_result["success"] = True
+                    
+                    # 更新记忆
+                    self.add_memory(
+                        f"步骤 {step + 1} 执行工具 {tool_name} 结果: {result}",
+                        MessageType.TOOL
+                    )
+                except Exception as e:
+                    step_result["result"] = str(e)
+                    step_result["success"] = False
+                    self.logger.error(f"步骤 {step + 1} 执行失败: {e}")
+            
+            steps.append(step_result)
+            
+            # 检查是否完成
+            if thought.get("completed", False):
+                self.logger.info(f"任务在步骤 {step + 1} 完成")
+                break
+            
+            # 更新目标
+            current_goal = thought.get("next_goal", "继续执行")
+        
+        return {
+            "original_goal": goal,
+            "steps": steps,
+            "completed": step < max_steps - 1,
+            "total_steps": len(steps)
+        }
+
+# ====================== 具体Agent实现 ======================
+
+class SimpleAgent(BaseAgent):
+    """简单Agent实现（使用规则或简单LLM）"""
+    
+    def __init__(self, name: str, description: str, **kwargs):
+        super().__init__(name, description, **kwargs)
+        self.rules = kwargs.get("rules", {})
+    
+    async def think(self, input_text: str, context: Dict[str, Any] = None) -> Dict[str, Any]:
+        """简单思考逻辑"""
+        # 这里可以替换为实际的LLM调用
+        # 示例实现：基于关键词的简单规则
+        
+        context = context or {}
+        
+        # 检查是否需要使用工具
+        if "搜索" in input_text or "查找" in input_text:
+            return {
+                "action": "use_tool",
+                "tool_name": "search_memory",
+                "tool_args": {"query": input_text},
+                "response": "我将搜索相关记忆..."
+            }
+        elif "计算" in input_text:
+            # 这里可以注册计算工具
+            return {
+                "action": "none",
+                "response": "我目前无法执行计算，但可以帮您搜索信息。",
+                "completed": True
+            }
+        else:
+            # 默认响应
+            return {
+                "action": "none",
+                "response": f"我收到您的消息: '{input_text}'。有什么可以帮助您的吗？",
+                "completed": True
+            }
+    
+    async def plan(self, goal: str) -> List[Dict[str, Any]]:
+        """简单规划逻辑"""
+        # 这里可以替换为更复杂的规划算法
+        return [
+            {"step": 1, "action": "理解目标", "goal": f"理解目标: {goal}"},
+            {"step": 2, "action": "分析需求", "goal": "分析实现目标所需的步骤"},
+            {"step": 3, "action": "执行", "goal": "执行具体操作"},
+            {"step": 4, "action": "总结", "goal": "总结执行结果"}
+        ]
+
+class LLMAgent(BaseAgent):
+    """基于LLM的Agent"""
+    
+    def __init__(self, name: str, description: str, llm_client=None, **kwargs):
+        super().__init__(name, description, **kwargs)
+        self.llm = llm_client or self._get_default_llm()
+        self.system_prompt = kwargs.get("system_prompt", self._default_system_prompt())
+    
+    def _get_default_llm(self):
+        """获取默认LLM（需要实际实现）"""
+        # 这里应该返回一个实际的LLM客户端
+        # 例如：OpenAI, Anthropic, 本地模型等
+        return None
+    
+    def _default_system_prompt(self) -> str:
+        """默认系统提示词"""
+        return f"""你是一个AI助手，名为 {self.name}。
+        你的描述: {self.description}
+        
+        你可以使用以下工具:
+        {json.dumps(self.tools.list_tools(), indent=2, ensure_ascii=False)}
+        
+        请根据用户请求决定是否需要使用工具，如果需要，请以JSON格式响应:
+        {{
+            "action": "use_tool",
+            "tool_name": "工具名称",
+            "tool_args": {{"参数": "值"}},
+            "reasoning": "使用工具的原因"
+        }}
+        
+        如果不需要工具，请直接响应:
+        {{
+            "action": "none",
+            "response": "你的响应内容",
+            "reasoning": "思考过程"
+        }}
+        
+        请确保响应是有效的JSON格式。"""
+    
+    async def think(self, input_text: str, context: Dict[str, Any] = None) -> Dict[str, Any]:
+        """使用LLM进行思考"""
+        if not self.llm:
+            raise ValueError("LLM客户端未配置")
+        
+        # 构建对话历史
+        messages = [
+            {"role": "system", "content": self.system_prompt}
+        ]
+        
+        # 添加上下文
+        recent = context.get("recent_messages", []) if context else []
+        for msg in recent[-5:]:  # 最近5条消息
+            messages.append({
+                "role": "user" if msg.role == MessageType.USER else "assistant",
+                "content": msg.content
+            })
+        
+        # 添加当前输入
+        messages.append({"role": "user", "content": input_text})
+        
+        try:
+            # 调用LLM（这里需要根据实际的LLM客户端调整）
+            # response = await self.llm.chat.completions.create(
+            #     model="gpt-4",
+            #     messages=messages,
+            #     response_format={"type": "json_object"}
+            # )
+            # result = json.loads(response.choices[0].message.content)
+            
+            # 模拟响应（实际使用时请注释掉）
+            result = {
+                "action": "none",
+                "response": f"这是对 '{input_text}' 的模拟响应。实际使用时请连接真正的LLM。",
+                "reasoning": "这是一个模拟的思考过程。"
+            }
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"LLM调用失败: {e}")
+            return {
+                "action": "none",
+                "response": "思考过程中发生错误。",
+                "error": str(e)
+            }
+    
+    async def plan(self, goal: str) -> List[Dict[str, Any]]:
+        """使用LLM进行规划"""
+        # 实现类似于think方法的LLM调用，专门用于规划
+        # 这里简化为返回基本计划
+        return [
+            {"step": 1, "action": "分析目标", "goal": f"分析目标: {goal}"},
+            {"step": 2, "action": "制定策略", "goal": "制定实现策略"},
+            {"step": 3, "action": "执行步骤", "goal": "执行具体步骤"},
+            {"step": 4, "action": "评估结果", "goal": "评估执行结果"}
+        ]
+
+# ====================== 多Agent协作系统 ======================
+
+class MultiAgentSystem:
+    """多Agent协作系统"""
+    
+    def __init__(self):
+        self.agents: Dict[str, BaseAgent] = {}
+        self.coordinator: Optional[BaseAgent] = None
+        self.shared_memory = ShortTermMemory(max_size=500)
+    
+    def register_agent(self, agent: BaseAgent) -> None:
+        """注册Agent"""
+        self.agents[agent.name] = agent
+    
+    def set_coordinator(self, agent: BaseAgent) -> None:
+        """设置协调者Agent"""
+        self.coordinator = agent
+        self.register_agent(agent)
+    
+    async def collaborate(self, task: str, max_rounds: int = 5) -> Dict[str, Any]:
+        """多Agent协作执行任务"""
+        if not self.coordinator:
+            raise ValueError("未设置协调者Agent")
+        
+        results = {
+            "task": task,
+            "rounds": [],
+            "final_result": None
+        }
+        
+        current_task = task
+        for round_num in range(max_rounds):
+            round_result = {
+                "round": round_num + 1,
+                "coordinator_thought": None,
+                "agent_tasks": [],
+                "agent_results": []
+            }
+            
+            # 协调者思考
+            thought = await self.coordinator.think(
+                f"任务: {current_task}。请分析需要哪些专家Agent协助，并分配任务。",
+                {"round": round_num, "total_rounds": max_rounds}
+            )
+            round_result["coordinator_thought"] = thought
+            
+            # 分配任务给其他Agent（简化实现）
+            for agent_name, agent in self.agents.items():
+                if agent_name != self.coordinator.name:
+                    # 这里可以根据thought决定分配什么任务
+                    subtask = f"协助处理任务的一部分: {current_task}"
+                    agent_result = await agent.process(subtask)
+                    round_result["agent_tasks"].append({
+                        "agent": agent_name,
+                        "task": subtask
+                    })
+                    round_result["agent_results"].append({
+                        "agent": agent_name,
+                        "result": agent_result
+                    })
+                    
+                    # 添加到共享记忆
+                    self.shared_memory.add(Message(
+                        content=f"Agent {agent_name} 执行结果: {agent_result}",
+                        role=MessageType.AGENT,
+                        metadata={"agent": agent_name, "round": round_num}
+                    ))
+            
+            results["rounds"].append(round_result)
+            
+            # 检查是否完成
+            if thought.get("completed", False):
+                results["final_result"] = thought.get("response", "任务完成")
+                break
+            
+            # 更新任务
+            current_task = thought.get("next_goal", "继续协作")
+        
+        return results
+
+# ====================== 示例工具函数 ======================
+
+async def calculator(operation: str, a: float, b: float = None) -> float:
+    """计算器工具
+    
+    Args:
+        operation: 操作类型 (add, subtract, multiply, divide)
+        a: 第一个数字
+        b: 第二个数字
+    """
+    if operation == "add":
+        return a + (b or 0)
+    elif operation == "subtract":
+        return a - (b or 0)
+    elif operation == "multiply":
+        return a * (b or 1)
+    elif operation == "divide":
+        if b == 0:
+            raise ValueError("除数不能为零")
+        return a / b
+    else:
+        raise ValueError(f"不支持的操作: {operation}")
+
+async def web_search(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    """网络搜索工具（模拟）"""
+    # 这里可以替换为真实的搜索API
+    return [
+        {"title": f"关于 {query} 的结果 1", "url": "https://example.com/1", "snippet": f"这是关于 {query} 的第一个结果"},
+        {"title": f"关于 {query} 的结果 2", "url": "https://example.com/2", "snippet": f"这是关于 {query} 的第二个结果"}
+    ]
+
+async def get_weather(city: str) -> Dict[str, Any]:
+    """获取天气工具（模拟）"""
+    # 这里可以替换为真实的天气API
+    return {
+        "city": city,
+        "temperature": 22.5,
+        "condition": "晴天",
+        "humidity": 65,
+        "forecast": "未来几天晴朗"
+    }
+
+# ====================== 使用示例 ======================
+
+async def main():
+    """示例使用"""
+    
+    # 设置日志
+    logging.basicConfig(level=logging.INFO)
+    
+    # 创建工具注册表并注册工具
+    tools = ToolRegistry()
+    tools.register_function(calculator)
+    tools.register_function(web_search)
+    tools.register_function(get_weather)
+    
+    # 创建Agent
+    agent = SimpleAgent(
+        name="助手",
+        description="一个通用的AI助手",
+        tools=tools
+    )
+    
+    # 示例1: 简单对话
+    print("=== 示例1: 简单对话 ===")
+    response = await agent.process("你好，我是用户")
+    print(f"助手: {response}")
+    
+    # 示例2: 使用工具
+    print("\n=== 示例2: 使用工具 ===")
+    response = await agent.process("搜索天气信息")
+    print(f"助手: {response}")
+    
+    # 示例3: 执行计算
+    print("\n=== 示例3: 执行计算 ===")
+    try:
+        result = await agent.execute_tool("calculator", operation="add", a=10, b=20)
+        print(f"计算结果: {result}")
+    except Exception as e:
+        print(f"计算错误: {e}")
+    
+    # 示例4: 运行多步任务
+    print("\n=== 示例4: 运行多步任务 ===")
+    task_result = await agent.run("帮我查找天气并计算旅行预算", max_steps=5)
+    print(f"任务完成: {task_result['completed']}")
+    print(f"执行步骤: {task_result['total_steps']}")
+    
+    # 示例5: 多Agent系统
+    print("\n=== 示例5: 多Agent系统 ===")
+    
+    # 创建多个Agent
+    research_agent = SimpleAgent(
+        name="研究员",
+        description="负责研究工作",
+        tools=tools
+    )
+    
+    analysis_agent = SimpleAgent(
+        name="分析师",
+        description="负责数据分析",
+        tools=tools
+    )
+    
+    coordinator = SimpleAgent(
+        name="协调员",
+        description="负责协调多个Agent工作"
+    )
+    
+    # 创建多Agent系统
+    multi_agent_system = MultiAgentSystem()
+    multi_agent_system.set_coordinator(coordinator)
+    multi_agent_system.register_agent(research_agent)
+    multi_agent_system.register_agent(analysis_agent)
+    
+    # 执行协作任务
+    collaboration_result = await multi_agent_system.collaborate(
+        "研究气候变化对农业的影响",
+        max_rounds=3
+    )
+    
+    print(f"协作任务完成，共进行 {len(collaboration_result['rounds'])} 轮协作")
+
+if __name__ == "__main__":
+    asyncio.run(main())
